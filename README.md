@@ -1,0 +1,274 @@
+# DriveWarden
+
+Index a Windows drive once, then search it instantly, see exactly where the
+space went, find real duplicates, and commit a cleanup plan you reviewed first.
+
+**Read-only until you explicitly run `apply`.**
+
+Most disk cleaners do the looking and the deleting in one motion, which means
+you find out what they considered redundant after it is gone. DriveWarden splits
+those apart into separate verbs. The step that decides is `plan`, and it writes
+a plain JSON file naming every path it would touch. You read that file. Then
+`apply` executes it, and nothing else.
+
+---
+
+## Install
+
+No install, no dependencies. PowerShell 5.1, which ships with Windows 10 and 11.
+
+```powershell
+git clone https://github.com/JalalD/DriveWarden.git
+cd DriveWarden
+```
+
+If scripts are blocked on your machine (`Restricted` is the Windows default),
+run it per-invocation rather than weakening the machine-wide policy:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\DriveWarden.ps1 scan -Drive C:
+```
+
+Run elevated when scanning `C:`. Without it, `C:\Windows\Temp`, the Windows
+Update cache and a few service-owned folders are simply invisible, and on most
+machines that is several gigabytes you will not be told about.
+
+---
+
+## The five verbs
+
+| Verb | Writes? | What it does |
+|---|---|---|
+| `scan` | no | Walks the drive once, indexes and categorises every file, finds duplicate sets. Produces `index-<drive>.csv`, `scan-<drive>.json` and an HTML report. |
+| `search` | no | Queries the index instantly. No re-walk. |
+| `plan` | no | Turns duplicate sets into an explicit action list in `plan-<drive>.json`. |
+| `apply` | **yes** | Executes a plan. The only verb that changes anything. |
+| `restore` | yes | Puts back everything a quarantine apply moved. |
+
+Everything lands in `%USERPROFILE%\DriveWarden\` unless you pass `-DataDir`.
+
+---
+
+## Usage
+
+### Scan
+
+```powershell
+.\DriveWarden.ps1 scan -Drive D:
+.\DriveWarden.ps1 scan -Drive C: -NoDuplicates     # categories only, much faster
+.\DriveWarden.ps1 scan -Drive D: -DupeMinMB 50     # ignore small duplicates
+```
+
+A scan opens an HTML report when it finishes. Expect roughly four minutes per
+500 GB for the walk, plus hashing time if duplicate detection is on.
+
+### Search
+
+The point of the index is that searching never re-walks the disk.
+
+```powershell
+.\DriveWarden.ps1 search -Name "*.psd" -MinMB 10
+.\DriveWarden.ps1 search -Category "Games" -Top 30
+.\DriveWarden.ps1 search -Ext iso -SortBy size
+.\DriveWarden.ps1 search -Regex "\\node_modules\\" -MinMB 5
+.\DriveWarden.ps1 search -OlderThanDays 365 -MinMB 100 -ExportCsv stale.csv
+```
+
+| Filter | Meaning |
+|---|---|
+| `-Name` | wildcard on the file name only |
+| `-Regex` | regex against the full path |
+| `-Category` | substring of a category name |
+| `-Ext` | extension, with or without the dot |
+| `-MinMB` / `-MaxMB` | size bounds |
+| `-NewerThanDays` / `-OlderThanDays` | modified-time bounds |
+| `-SortBy` | `size`, `name`, `date`, `path` |
+| `-ExportCsv` | write the full result set to CSV |
+
+### Plan, then apply
+
+```powershell
+.\DriveWarden.ps1 plan -Drive D: -Mode Quarantine
+#   ... open %USERPROFILE%\DriveWarden\plan-D.json and read it ...
+.\DriveWarden.ps1 apply -Drive D: -Execute
+```
+
+`apply` without `-Execute` is a dry run. It re-checks every path at action
+time rather than trusting the plan: anything that has been protected, moved,
+or whose size changed since the plan was written is skipped.
+
+Steer which copy survives:
+
+```powershell
+.\DriveWarden.ps1 plan -Drive D: `
+    -PreferKeep   "D:\\laragon\\" `
+    -PreferRemove "D:\\Projects\\Company\\laragon\\"
+```
+
+Send whole folders to quarantine regardless of duplicate status:
+
+```powershell
+.\DriveWarden.ps1 plan -Drive D: -PurgePaths "D:\Old Stuff","D:\Downloads\installers"
+```
+
+### Restore
+
+```powershell
+.\DriveWarden.ps1 restore -Manifest "D:\_DriveWarden_Quarantine\20260920-130000\manifest.json" -Execute
+```
+
+---
+
+## Categorization
+
+Every file gets exactly one category. Rules are evaluated **in order and the
+first match wins**, which is the whole design — specific-and-large is checked
+before generic-and-everywhere, so a `.dll` inside a game folder counts as the
+game rather than as a loose binary.
+
+| Category | Caught by |
+|---|---|
+| Virtual disks & emulators | BlueStacks, VirtualBox, VMware, WSL, Docker; `.vhdx` `.vdi` `.vmdk` |
+| Games & launchers | a plain `Games\` folder, Steam, Epic, HoYoPlay, Activision, Rockstar, Battle.net, … |
+| AI models & datasets | HuggingFace caches, Ollama; `.gguf` `.safetensors` `.ckpt` |
+| Caches & temporary | Temp, browser caches, npm/yarn/pip, shader caches, Playwright, Puppeteer, logs |
+| Windows & system | `C:\Windows`, WinSxS, pagefile, hiberfil, recovery |
+| Developer tooling & SDKs | node_modules, SDKs, JDKs, Visual Studio, laragon/XAMPP, Oracle, Eclipse |
+| Installed applications | Program Files, AppData, ProgramData |
+| Cloud sync folders | OneDrive, Dropbox, Google Drive, iCloud |
+| Disc images & installers | Downloads; `.iso` `.msi` `.exe` `.bin` |
+| Video & audio / Images & design / Documents & archives | by extension |
+| Other user files | anything else under `C:\Users\` |
+| Unclassified | everything else |
+
+**A large `Unclassified` bucket means the rules do not fit your machine, not
+that the files are mysterious.** Open `DriveWarden.ps1`, find `$script:Categories`,
+and add a path fragment. On the machine this was built against, 385 GB landed
+in Unclassified on the first run purely because games lived in a plain
+`D:\Games\` folder that no rule mentioned. One added fragment fixed it.
+
+---
+
+## Duplicates, and the best course of action
+
+### How they are found
+
+Three stages, so that almost nothing is hashed unnecessarily:
+
+1. **Group by exact byte size.** Free — it comes out of the walk.
+2. **Hash the first 128 KB** of everything in a group that still has company.
+   This eliminates same-size-different-content in one cheap read.
+3. **Full SHA256** of whatever still matches. Only genuine candidates ever
+   reach this stage.
+
+Sets that clear stage 3 are marked `confirmed`. Files above `-MaxFullHashMB`
+(default 2 GB) skip stage 3 and are marked `probable` — size and first 128 KB
+matched, but they were too large to read end to end. Check those two files
+yourself before acting.
+
+### What to actually do
+
+Work top-down. The largest handful of sets is almost always most of the waste;
+a thousand 4 KB duplicates are not worth your attention.
+
+Then pick a mode, in this order of preference:
+
+**1. Hardlink** — the best answer when both copies are on the same volume.
+Every path keeps working, the bytes exist once, and the space comes back. It
+cannot break a program, because nothing moves. This is the right default for
+two checkouts of the same toolchain, or an app that ships identical assets in
+several version folders.
+
+```powershell
+.\DriveWarden.ps1 plan -Drive D: -Mode Hardlink
+```
+
+**2. Quarantine** — when you want the copy gone but want a way back. The extra
+copy moves into `<drive>\_DriveWarden_Quarantine\<timestamp>\` with its original
+path preserved underneath, and a `manifest.json` records every move. Space is
+only truly reclaimed when you delete that folder, which is the point: you get
+to run for a week first and find out what broke.
+
+**3. Delete** — only for things you can re-download, and only after a scan you
+have actually read. There is no undo.
+
+### What DriveWarden will never touch
+
+**Byte-identical is not the same as redundant.** This is the single most
+important thing to understand before deduplicating anything.
+
+Database engines pre-allocate fixed-size log files. They are identical
+*precisely because they are empty*. A naive deduplicator sees 124 copies of the
+same 3.1 MB file and offers to reclaim 384 MB; taking that offer corrupts the
+database. Git object stores are meant to contain repeated blobs. Windows owns
+its own files.
+
+So these patterns are excluded before the keep/remove decision is even made,
+and **the exclusion is not overridable by a parameter** — that is deliberate:
+
+- InnoDB internals — `#innodb_redo\`, `#ib_*`, `ibdata*`, `*.ibd`, `*.dblwr`, `undo_*`, `binlog.*`
+- MySQL / laragon / XAMPP data directories
+- PostgreSQL `pg_wal`, `pg_xact`, and data directories
+- MongoDB journals
+- Oracle `oradata`, `*.dbf`
+- `.git\` and `.svn\` object stores
+- `C:\Windows`, `C:\Program Files*`, System Volume Information, `$RECYCLE.BIN`
+- `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`, `bootmgr`
+- DriveWarden's own quarantine
+
+If **any** member of a duplicate set sits in one of those, the **entire set is
+skipped**. A set only means anything as a whole, and a half-resolved data
+directory is worse than an untouched one. Apply the same rule if you are ever
+doing this by hand.
+
+### Which copy survives
+
+Within a set, the keeper is chosen by, in order:
+
+1. `-PreferKeep` regex match (+100)
+2. `-PreferRemove` regex match (−100)
+3. most recently modified
+4. shortest full path
+
+The recency tie-break is usually right: between two copies of a toolchain, the
+one you are actually using is the one something has written to lately.
+
+---
+
+## Safety model
+
+- `scan`, `search` and `plan` contain no code that deletes, moves or modifies.
+- `apply` is the only verb that writes, and it needs `-Execute` on top of that.
+- Every path is re-checked at action time. A stale plan cannot act on a file
+  that has since changed size, moved, or become protected.
+- The protected-path list is checked again inside `apply`, not just in `plan`.
+- Quarantine writes a manifest before you need it, not after.
+
+---
+
+## Output files
+
+| File | What it is |
+|---|---|
+| `index-<drive>.csv` | every file: path, bytes, modified, extension, category |
+| `scan-<drive>.json` | category totals, largest files, duplicate sets |
+| `plan-<drive>.json` | the action list — read this before `apply` |
+| `report-<drive>.html` | the dashboard, opened automatically after a scan |
+| `<drive>\_DriveWarden_Quarantine\<stamp>\manifest.json` | restore data |
+
+---
+
+## Limitations
+
+- Windows only. It leans on NTFS, Authenticode and the Windows path model.
+- `Hardlink` mode is same-volume only; NTFS hard links cannot cross drives.
+- A scan is a point-in-time snapshot. Re-scan before acting on an old plan —
+  `apply` will skip anything that changed, but a fresh scan is better.
+- Duplicate detection ignores files below `-DupeMinMB` (default 1 MB).
+- It is not antivirus and makes no claims about whether a file is malicious.
+
+---
+
+## License
+
+MIT.

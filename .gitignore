@@ -1,0 +1,6 @@
+index-*.csv
+scan-*.json
+plan-*.json
+report-*.html
+*.log
+_DriveWarden_Quarantine/
