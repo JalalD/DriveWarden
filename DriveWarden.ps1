@@ -102,6 +102,10 @@ function Get-Paths {
 
 function Write-Json {
     param($Object, [string]$Path, [int]$Depth = 8)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Write-Warning 'Write-Json got an empty path - refusing to write.'
+        return $false
+    }
     try {
         $j = $Object | ConvertTo-Json -Depth $Depth -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($j)) { throw 'ConvertTo-Json produced nothing.' }
@@ -194,6 +198,15 @@ $script:NeverTouch = @(
     '\\pagefile\.sys$','\\hiberfil\.sys$','\\swapfile\.sys$','\\bootmgr$'
     '\\_drivewarden_quarantine\\'
 )
+function Get-AppRoot {
+    # First two path segments: "D:\laragon", "D:\Program Files". Good enough
+    # to tell "two copies inside one application" from "two separate trees".
+    param([string]$Path)
+    $parts = $Path -split '\\'
+    if ($parts.Count -le 2) { return ($parts -join '\') }
+    ($parts[0..1] -join '\').ToLowerInvariant()
+}
+
 function Test-Protected {
     param([string]$Path)
     $low = $Path.ToLowerInvariant()
@@ -206,7 +219,7 @@ function Test-Protected {
 # ============================================================================
 
 function Invoke-Scan {
-    $P = Get-Paths -D $Drive
+    $Store = Get-Paths -D $Drive
     if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
 
     Write-Host ''
@@ -222,7 +235,7 @@ function Invoke-Scan {
     $dupeMin = [int64]$DupeMinMB * 1MB
     $lastTick = Get-Date
 
-    $sw = [System.IO.StreamWriter]::new($P.Index, $false, [System.Text.Encoding]::UTF8)
+    $sw = [System.IO.StreamWriter]::new($Store.Index, $false, [System.Text.Encoding]::UTF8)
     $sw.WriteLine('Path,Bytes,Modified,Ext,Category')
 
     Step "Walking $Drive\ ..."
@@ -293,7 +306,7 @@ function Invoke-Scan {
         }
         foreach ($m in $errSamples) { Say ("  - {0}" -f $m) 'DarkYellow' }
     }
-    Say ("index: {0}" -f $P.Index) 'DarkGray'
+    Say ("index: {0}" -f $Store.Index) 'DarkGray'
 
     # --- duplicates ---------------------------------------------------------
     $dupes = New-Object System.Collections.Generic.List[object]
@@ -378,9 +391,9 @@ function Invoke-Scan {
     $scan['DuplicateSets'] = if ($dupeSorted.Count) { $dupeSorted[0..([math]::Min(200,$dupeSorted.Count)-1)] } else { @() }
     $scan['DuplicateSetCount']   = [int]$dupeSorted.Count
     $scan['DuplicateWastedBytes']= [int64]$wasted
-    [void](Write-Json -Object $scan -Path $P.Scan)
+    [void](Write-Json -Object $scan -Path $Store.Scan)
 
-    New-Report -Scan $scan -Path $P.Report
+    New-Report -Scan $scan -Path $Store.Report
 
     Write-Host ''
     Write-Host ("  {0}\ - by category" -f $Drive) -ForegroundColor White
@@ -388,13 +401,13 @@ function Invoke-Scan {
         Write-Host ("  {0,-28} {1,10}  {2,5}%  {3,9:N0} files" -f $c.Category, (Format-Size $c.Bytes), $c.Percent, $c.Files)
     }
     Write-Host ''
-    Say ("Report : {0}" -f $P.Report) 'Cyan'
-    Say ("Index  : {0}" -f $P.Index) 'DarkGray'
-    Say ("Scan   : {0}" -f $P.Scan) 'DarkGray'
+    Say ("Report : {0}" -f $Store.Report) 'Cyan'
+    Say ("Index  : {0}" -f $Store.Index) 'DarkGray'
+    Say ("Scan   : {0}" -f $Store.Scan) 'DarkGray'
     Write-Host ''
     Say 'Read-only. Nothing was changed.' 'Green'
     Write-Host ''
-    try { Invoke-Item -LiteralPath $P.Report } catch {}
+    try { Invoke-Item -LiteralPath $Store.Report } catch {}
 }
 
 function Get-HeadHash {
@@ -415,11 +428,11 @@ function Get-HeadHash {
 # ============================================================================
 
 function Invoke-Search {
-    $P = Get-Paths -D $Drive
-    if (-not (Test-Path -LiteralPath $P.Index)) { throw "No index for $Drive. Run:  .\DriveWarden.ps1 scan -Drive $Drive" }
+    $Store = Get-Paths -D $Drive
+    if (-not (Test-Path -LiteralPath $Store.Index)) { throw "No index for $Drive. Run:  .\DriveWarden.ps1 scan -Drive $Drive" }
 
     Step "Loading index..."
-    $rows = Import-Csv -LiteralPath $P.Index
+    $rows = Import-Csv -LiteralPath $Store.Index
     Say ("{0:N0} files indexed" -f $rows.Count) 'DarkGray'
 
     $r = $rows
@@ -463,9 +476,9 @@ function Invoke-Search {
 # ============================================================================
 
 function Invoke-Plan {
-    $P = Get-Paths -D $Drive
-    if (-not (Test-Path -LiteralPath $P.Scan)) { throw "No scan for $Drive. Run:  .\DriveWarden.ps1 scan -Drive $Drive" }
-    $scan = Get-Content -LiteralPath $P.Scan -Raw -Encoding UTF8 | ConvertFrom-Json
+    $Store = Get-Paths -D $Drive
+    if (-not (Test-Path -LiteralPath $Store.Scan)) { throw "No scan for $Drive. Run:  .\DriveWarden.ps1 scan -Drive $Drive" }
+    $scan = Get-Content -LiteralPath $Store.Scan -Raw -Encoding UTF8 | ConvertFrom-Json
 
     $qRoot = Join-Path ($Drive + '\') ('_DriveWarden_Quarantine\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $actions = New-Object System.Collections.Generic.List[object]
@@ -505,14 +518,68 @@ function Invoke-Plan {
         }
         if ($live.Count -lt 2) { continue }
 
-        $scored = $live | ForEach-Object {
-            $s = 0
-            foreach ($k in $PreferKeep)   { if ($_.FullName -match $k) { $s += 100 } }
-            foreach ($rm in $PreferRemove){ if ($_.FullName -match $rm) { $s -= 100 } }
-            [pscustomobject]@{ Item=$_; Score=$s; Mtime=$_.LastWriteTime; Len=$_.FullName.Length }
+        # Identical bytes at two paths do not make either one redundant.
+        # vim ships ex/view/rvim as the SAME executable and dispatches on
+        # argv[0]; Apache and PHP each load their own icudt72.dll from their
+        # own folder; a game opens an asset by fixed path. Remove either copy
+        # and something breaks. So in a destructive mode the unit of decision
+        # is the application tree, not the file: every tree keeps its copies
+        # unless you named that tree with -PreferRemove.
+        $marked = $live | ForEach-Object {
+            $stale = $false
+            foreach ($rm in $PreferRemove) { if ($_.FullName -match $rm) { $stale = $true; break } }
+            [pscustomobject]@{ Item=$_; Root=(Get-AppRoot $_.FullName); Stale=$stale }
         }
-        $keeper = ($scored | Sort-Object -Property @{E='Score';D=$true}, @{E='Mtime';D=$true}, @{E='Len';D=$false})[0].Item
-        foreach ($l in ($live | Where-Object { $_.FullName -ne $keeper.FullName })) {
+
+        $losers = @()
+        $keeper = $null
+
+        if ($Mode -eq 'Hardlink') {
+            # A hard link keeps every path and name, so it is safe anywhere.
+            $scored = $marked | ForEach-Object {
+                $sc = 0
+                foreach ($k in $PreferKeep) { if ($_.Item.FullName -match $k) { $sc += 100 } }
+                if ($_.Stale) { $sc -= 100 }
+                [pscustomobject]@{ Item=$_.Item; Score=$sc; Mtime=$_.Item.LastWriteTime; Len=$_.Item.FullName.Length }
+            }
+            $keeper = ($scored | Sort-Object -Property @{E='Score';D=$true}, @{E='Mtime';D=$true}, @{E='Len';D=$false})[0].Item
+            $losers = $live | Where-Object { $_.FullName -ne $keeper.FullName }
+        }
+        else {
+            $staleOnes = @($marked | Where-Object { $_.Stale })
+            $keepOnes  = @($marked | Where-Object { -not $_.Stale })
+
+            if ($staleOnes.Count -gt 0 -and $keepOnes.Count -gt 0) {
+                # Named as stale, and a live copy survives elsewhere.
+                $keeper = ($keepOnes | Sort-Object { $_.Item.LastWriteTime } -Descending)[0].Item
+                $losers = $staleOnes | ForEach-Object { $_.Item }
+            }
+            elseif ($keepOnes.Count -eq 0) {
+                # The whole set is inside a tree you marked stale: keep one.
+                $keeper = ($staleOnes | Sort-Object { $_.Item.LastWriteTime } -Descending)[0].Item
+                $losers = $staleOnes | Where-Object { $_.Item.FullName -ne $keeper.FullName } | ForEach-Object { $_.Item }
+            }
+            else {
+                # Nothing marked stale. Deduplicating a user folder is fine;
+                # pruning an application's own install tree is not.
+                $roots = @($marked.Root | Select-Object -Unique)
+                $userData = ($roots.Count -eq 1 -and $roots[0] -match '\\(downloads|documents|desktop|pictures|videos|music)$')
+                if ($userData) {
+                    $keeper = ($marked | Sort-Object { $_.Item.LastWriteTime } -Descending)[0].Item
+                    $losers = $marked | Where-Object { $_.Item.FullName -ne $keeper.FullName } | ForEach-Object { $_.Item }
+                } else {
+                    $skipped.Add([pscustomobject]@{
+                        Path=$paths[0]
+                        Reason="application tree, no copy marked stale - use -Mode Hardlink or name one with -PreferRemove"
+                        SetBytes=[int64]$set.Bytes; Copies=$paths.Count })
+                    continue
+                }
+            }
+        }
+
+        if (-not $keeper -or $losers.Count -eq 0) { continue }
+
+        foreach ($l in $losers) {
             $actions.Add([pscustomobject]@{
                 Action=$Mode; Path=$l.FullName; Bytes=[int64]$l.Length
                 Keeper=$keeper.FullName; Why="duplicate of keeper ($($set.Confidence))"
@@ -531,7 +598,7 @@ function Invoke-Plan {
     $plan['ActionCount']    = $actions.Count
     $plan['Actions']        = AsArray $actions
     $plan['Skipped']        = AsArray $skipped
-    [void](Write-Json -Object $plan -Path $P.Plan)
+    [void](Write-Json -Object $plan -Path $Store.Plan)
 
     Write-Host ''
     Write-Host '  DriveWarden plan' -ForegroundColor White
@@ -542,8 +609,8 @@ function Invoke-Plan {
     Say ("Would reclaim  : {0}" -f (Format-Size $freed)) 'Cyan'
     Say ("Protected      : {0} left alone" -f $skipped.Count) 'Magenta'
     Write-Host ''
-    Say ("Plan written to: {0}" -f $P.Plan) 'Cyan'
-    Say 'Read it, then run:  .\DriveWarden.ps1 apply -Drive ' + $Drive + ' -Execute' 'DarkGray'
+    Say ("Plan written to: {0}" -f $Store.Plan) 'Cyan'
+    Say "Read it, then run:  .\DriveWarden.ps1 apply -Drive $Drive -Execute" 'DarkGray'
     Write-Host ''
 }
 
@@ -552,8 +619,8 @@ function Invoke-Plan {
 # ============================================================================
 
 function Invoke-Apply {
-    $P = Get-Paths -D $Drive
-    $pf = if ($PlanFile) { $PlanFile } else { $P.Plan }
+    $Store = Get-Paths -D $Drive
+    $pf = if ($PlanFile) { $PlanFile } else { $Store.Plan }
     if (-not (Test-Path -LiteralPath $pf)) { throw "No plan found: $pf  - run:  .\DriveWarden.ps1 plan -Drive $Drive" }
     $plan = Get-Content -LiteralPath $pf -Raw -Encoding UTF8 | ConvertFrom-Json
 
@@ -667,6 +734,10 @@ function Invoke-Restore {
 
 function New-Report {
     param($Scan, [string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Write-Warning 'New-Report got an empty path - refusing to write.'
+        return
+    }
 
     $css = @'
 <style>
@@ -799,14 +870,14 @@ switch ($Command) {
     'apply'   { Invoke-Apply }
     'restore' { Invoke-Restore }
     'report'  {
-        $P = Get-Paths -D $Drive
-        if (-not (Test-Path -LiteralPath $P.Scan)) { throw "No scan for $Drive." }
-        $s = Get-Content -LiteralPath $P.Scan -Raw -Encoding UTF8 | ConvertFrom-Json
+        $Store = Get-Paths -D $Drive
+        if (-not (Test-Path -LiteralPath $Store.Scan)) { throw "No scan for $Drive." }
+        $s = Get-Content -LiteralPath $Store.Scan -Raw -Encoding UTF8 | ConvertFrom-Json
         $o = New-Object System.Collections.Specialized.OrderedDictionary
         foreach ($p in $s.PSObject.Properties) { $o[$p.Name] = $p.Value }
-        New-Report -Scan $o -Path $P.Report
-        Say "Report: $($P.Report)" 'Cyan'
-        try { Invoke-Item -LiteralPath $P.Report } catch {}
+        New-Report -Scan $o -Path $Store.Report
+        Say "Report: $($Store.Report)" 'Cyan'
+        try { Invoke-Item -LiteralPath $Store.Report } catch {}
     }
     default   { Show-Help }
 }

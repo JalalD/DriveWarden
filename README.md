@@ -221,9 +221,36 @@ skipped**. A set only means anything as a whole, and a half-resolved data
 directory is worse than an untouched one. Apply the same rule if you are ever
 doing this by hand.
 
+### Identical bytes are not always the same file
+
+This one is easy to get wrong, and the consequences are silent.
+
+`vim` ships `ex.exe`, `view.exe`, `rview.exe` and `rvim.exe` as **the same
+executable**, dispatching on `argv[0]`. They hash identically. Delete three of
+them to "save space" and `view` and `rvim` stop existing. Apache and PHP each
+load their own copy of `icudt72.dll` from their own directory. A game opens an
+asset by a fixed path and does not care that an identical byte sequence exists
+two folders over.
+
+So in `Quarantine` and `Delete` mode, the unit of decision is **the application
+tree, not the file**:
+
+- Copies are grouped by their first two path segments (`D:\laragon`, `D:\Git`).
+- A tree you named with `-PreferRemove` is stale: its copies can go.
+- Every other tree **keeps all of its copies**. Not one — all of them.
+- If no tree is marked stale, the set is skipped, with a note telling you to
+  either use `-Mode Hardlink` or name a tree explicitly.
+- The exception is a plain user folder — `Downloads`, `Documents`, `Desktop`,
+  `Pictures`, `Videos`, `Music` — where a second copy really is just a second
+  copy, and the newest one wins.
+
+`Hardlink` mode has none of these restrictions, because it removes nothing:
+every path and every name survives, and the bytes are stored once. That is why
+it is the recommended mode for duplicates inside an application.
+
 ### Which copy survives
 
-Within a set, the keeper is chosen by, in order:
+Where a choice is genuinely open, the keeper is picked by, in order:
 
 1. `-PreferKeep` regex match (+100)
 2. `-PreferRemove` regex match (−100)
@@ -268,6 +295,24 @@ one you are actually using is the one something has written to lately.
 - It is not antivirus and makes no claims about whether a file is malicious.
 
 ---
+
+## Why the safety rules look like this
+
+Every exclusion in this tool exists because a naive version of it proposed
+something destructive on a real machine, and the proposal was read before it
+ran:
+
+- 124 identical 3.1 MB files in a MySQL `#innodb_redo` directory, offered up as
+  384 MB of free space. They are identical because they are pre-allocated and
+  empty. Taking that offer corrupts the database.
+- `ex.exe`, `view.exe`, `rview.exe` and `rvim.exe` inside a Git install, each
+  one a byte-perfect copy of the others, and each one needed.
+- Apache's `icudt72.dll`, proposed for removal because PHP shipped the same file.
+- A game's `global-metadata.dat`, proposed for removal from `Native\` because an
+  identical copy sat in `Managed\`.
+
+None of those would have been caught by hashing alone. That is the entire
+argument for `plan` being a separate verb that writes a file you read.
 
 ## License
 
