@@ -4,3 +4,5 @@ plan-*.json
 report-*.html
 *.log
 _DriveWarden_Quarantine/
+diff-*.json
+history/

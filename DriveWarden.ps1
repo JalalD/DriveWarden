@@ -17,6 +17,9 @@
                  it to plan.json. Changes nothing.
         apply    execute a plan.json. THIS is the only verb that writes.
         restore  put back everything an apply quarantined.
+        diff     compare the latest scan with the previous one (or any older
+                 scan file) - which categories, folders and big files grew,
+                 shrank, appeared or vanished. Changes nothing.
 
     plan.json is the contract: every path that would be touched is named in it,
     and you are meant to read it before running apply.
@@ -32,11 +35,15 @@
     .\DriveWarden.ps1 apply -Drive D: -Execute
 .EXAMPLE
     .\DriveWarden.ps1 restore -Manifest "D:\_DriveWarden_Quarantine\20260920-130000\manifest.json" -Execute
+.EXAMPLE
+    .\DriveWarden.ps1 diff -Drive C:
+.EXAMPLE
+    .\DriveWarden.ps1 diff -Drive C: -Against "$env:USERPROFILE\DriveWarden\history\scan-C-20260920-121445.json" -MinMB 200
 #>
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet('scan','search','plan','apply','restore','report','help')]
+    [ValidateSet('scan','search','plan','apply','restore','report','diff','help')]
     [string]$Command = 'help',
 
     [ValidatePattern('^[A-Za-z]:$')]
@@ -67,12 +74,21 @@ param(
     [string]$Manifest,
     [switch]$Execute,
 
+    [string]$Against,
+    [int]$KeepHistory = 12,
+
     [string]$DataDir = (Join-Path $env:USERPROFILE 'DriveWarden')
 )
 
 $ErrorActionPreference = 'Continue'
+$script:TopGiven = $PSBoundParameters.ContainsKey('Top')
 $script:Start   = Get-Date
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
+# Folder roll-up stored in every scan so `diff` can say exactly which folder
+# grew. Depth 5 reaches e.g. C:\Users\me\AppData\Local\<app>.
+$script:FolderDepth = 5
+$script:FolderFloor = 25MB
+$script:FolderCap   = 4000
 
 # ============================================================================
 # Helpers
@@ -97,6 +113,9 @@ function Get-Paths {
         Scan   = Join-Path $DataDir "scan-$d.json"
         Plan   = Join-Path $DataDir "plan-$d.json"
         Report = Join-Path $DataDir "report-$d.html"
+        Diff   = Join-Path $DataDir "diff-$d.json"
+        History= Join-Path $DataDir 'history'
+        Letter = $d
     }
 }
 
@@ -229,6 +248,7 @@ function Invoke-Scan {
 
     $catBytes = @{}; $catFiles = @{}; $catFolder = @{}
     $bySize   = @{}
+    $dirBytes = @{}
     $largest  = New-Object System.Collections.Generic.List[object]
     $files = 0; $bytes = 0L; $denied = 0
     $errSamples = New-Object System.Collections.Generic.List[string]
@@ -274,6 +294,8 @@ function Invoke-Scan {
                 $bucket = if ($parts.Count -le 3) { $parts -join '\' } else { $parts[0..2] -join '\' }
                 $fb = $catFolder[$cat]
                 if ($fb.ContainsKey($bucket)) { $fb[$bucket] += $len } else { $fb[$bucket] = $len }
+                $dn = $f.DirectoryName
+                if ($dirBytes.ContainsKey($dn)) { $dirBytes[$dn] += $len } else { $dirBytes[$dn] = $len }
 
                 $line = '"{0}",{1},{2:yyyy-MM-dd},{3},"{4}"' -f $path.Replace('"','""'), $len, $f.LastWriteTime, $ext, $cat
                 $sw.WriteLine($line)
@@ -375,6 +397,24 @@ function Invoke-Scan {
     try { $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$Drive'" -ErrorAction Stop } catch {}
     $dupeSorted = @($dupes | Sort-Object Wasted -Descending)
 
+    # --- folder roll-up (for diff) -------------------------------------------
+    $roll = @{}
+    foreach ($k in $dirBytes.Keys) {
+        $parts = $k.TrimEnd('\') -split '\\'
+        $v = $dirBytes[$k]
+        $max = [math]::Min($parts.Count - 1, $script:FolderDepth)
+        $key = $parts[0]
+        for ($d = 1; $d -le $max; $d++) {
+            $key = $key + '\' + $parts[$d]
+            if ($roll.ContainsKey($key)) { $roll[$key] += $v } else { $roll[$key] = $v }
+        }
+    }
+    $folderSizes = @(
+        $roll.GetEnumerator() | Where-Object { $_.Value -ge $script:FolderFloor } |
+            Sort-Object Value -Descending | Select-Object -First $script:FolderCap |
+            ForEach-Object { [pscustomobject]@{ Path=$_.Key; Bytes=[int64]$_.Value } }
+    )
+
     $scan = New-Object System.Collections.Specialized.OrderedDictionary
     $scan['Version']      = $script:Version
     $scan['GeneratedAt']  = (Get-Date).ToString('o')
@@ -391,6 +431,10 @@ function Invoke-Scan {
     $scan['DuplicateSets'] = if ($dupeSorted.Count) { $dupeSorted[0..([math]::Min(200,$dupeSorted.Count)-1)] } else { @() }
     $scan['DuplicateSetCount']   = [int]$dupeSorted.Count
     $scan['DuplicateWastedBytes']= [int64]$wasted
+    $scan['FolderSizesDepth']      = [int]$script:FolderDepth
+    $scan['FolderSizesFloorBytes'] = [int64]$script:FolderFloor
+    $scan['FolderSizes']           = $folderSizes
+    Save-ScanHistory -Store $Store
     [void](Write-Json -Object $scan -Path $Store.Scan)
 
     New-Report -Scan $scan -Path $Store.Report
@@ -404,6 +448,9 @@ function Invoke-Scan {
     Say ("Report : {0}" -f $Store.Report) 'Cyan'
     Say ("Index  : {0}" -f $Store.Index) 'DarkGray'
     Say ("Scan   : {0}" -f $Store.Scan) 'DarkGray'
+    if (@(Get-ChildItem -LiteralPath $Store.History -Filter ("scan-{0}-*.json" -f $Store.Letter) -ErrorAction SilentlyContinue).Count) {
+        Say ("Compare with the previous scan:  .\DriveWarden.ps1 diff -Drive {0}" -f $Drive) 'DarkGray'
+    }
     Write-Host ''
     Say 'Read-only. Nothing was changed.' 'Green'
     Write-Host ''
@@ -844,6 +891,222 @@ function filterDupes(){
     $sb.ToString() | Set-Content -LiteralPath $Path -Encoding UTF8
 }
 
+
+# ============================================================================
+# history + diff
+# ============================================================================
+
+function Save-ScanHistory {
+    # Keep the scan we are about to overwrite, so `diff` has something to
+    # compare against. Only the small JSON summary is kept, never the index.
+    param($Store)
+    if (-not (Test-Path -LiteralPath $Store.Scan)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $Store.History)) { New-Item -ItemType Directory -Path $Store.History -Force | Out-Null }
+        $stamp = (Get-Item -LiteralPath $Store.Scan).LastWriteTime.ToString('yyyyMMdd-HHmmss')
+        $dest  = Join-Path $Store.History ("scan-{0}-{1}.json" -f $Store.Letter, $stamp)
+        Copy-Item -LiteralPath $Store.Scan -Destination $dest -Force -ErrorAction Stop
+        $keep = [math]::Max(1, $KeepHistory)
+        Get-ChildItem -LiteralPath $Store.History -Filter ("scan-{0}-*.json" -f $Store.Letter) |
+            Sort-Object Name -Descending | Select-Object -Skip $keep | Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Could not archive the previous scan: $($_.Exception.Message)"
+    }
+}
+
+function Get-Prop { param($o, [string]$n) if ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+
+function Read-ScanFile {
+    param([string]$Path)
+    $o = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    $when = $null
+    $g = Get-Prop $o 'GeneratedAt'
+    if ($g) { try { $when = [datetime]$g } catch {} }
+    if (-not $when) { $when = (Get-Item -LiteralPath $Path).LastWriteTime }
+    [pscustomobject]@{ Path=$Path; When=$when; Data=$o }
+}
+
+function Get-FolderMap {
+    # Fine mode: the per-folder roll-up every scan since 1.1.0 stores.
+    # Coarse mode: older scans only have each category's top folders, so sum
+    # those. Both sides of a diff always use the same mode.
+    param($Data, [switch]$Coarse)
+    $m = @{}
+    if (-not $Coarse) {
+        foreach ($f in @(Get-Prop $Data 'FolderSizes')) { if ($f) { $m[[string]$f.Path] = [int64]$f.Bytes } }
+        return $m
+    }
+    foreach ($c in @(Get-Prop $Data 'Categories')) {
+        foreach ($t in @(Get-Prop $c 'TopFolders')) {
+            if (-not $t) { continue }
+            $k = [string]$t.Path
+            if ($m.ContainsKey($k)) { $m[$k] += [int64]$t.Bytes } else { $m[$k] = [int64]$t.Bytes }
+        }
+    }
+    $m
+}
+
+function Format-Delta {
+    param([double]$D)
+    if ($D -eq 0) { return '0 B' }
+    $(if ($D -gt 0) { '+' } else { '-' }) + (Format-Size ([math]::Abs($D)))
+}
+
+function Invoke-Diff {
+    $Store = Get-Paths -D $Drive
+    if (-not (Test-Path -LiteralPath $Store.Scan)) { throw "No scan for $Drive yet. Run: .\DriveWarden.ps1 scan -Drive $Drive" }
+    $new = Read-ScanFile -Path $Store.Scan
+
+    if ($Against) {
+        if (-not (Test-Path -LiteralPath $Against)) { throw "Not found: $Against" }
+        $oldPath = (Resolve-Path -LiteralPath $Against).Path
+    } else {
+        $prev = Get-ChildItem -LiteralPath $Store.History -Filter ("scan-{0}-*.json" -f $Store.Letter) -ErrorAction SilentlyContinue |
+                    Sort-Object Name -Descending | Select-Object -First 1
+        if (-not $prev) {
+            Say "Only one scan of $Drive so far - nothing to compare yet." 'Yellow'
+            Say "Run 'scan' again later (the current one is kept automatically), or pass -Against <older scan json>." 'DarkGray'
+            return
+        }
+        $oldPath = $prev.FullName
+    }
+    $old = Read-ScanFile -Path $oldPath
+
+    $thr  = if ($MinMB -gt 0) { [int64]$MinMB * 1MB } else { 50MB }
+    $rows = if ($script:TopGiven) { $Top } else { 15 }
+    $fine = [bool](Get-Prop $old.Data 'FolderSizes') -and [bool](Get-Prop $new.Data 'FolderSizes')
+    $oldFloor = [int64](Get-Prop $old.Data 'FolderSizesFloorBytes')
+
+    Write-Host ''
+    Write-Host ("  DriveWarden diff - {0}\  (read-only)" -f $Drive) -ForegroundColor White
+    Write-Host   '  ==================================' -ForegroundColor White
+    Say ("from {0:yyyy-MM-dd HH:mm}  ->  {1:yyyy-MM-dd HH:mm}   ({2:N0} days)" -f $old.When, $new.When, ($new.When - $old.When).TotalDays)
+    Say ("base : {0}" -f $old.Path) 'DarkGray'
+
+    $oF = [int64](Get-Prop $old.Data 'FreeBytes'); $nF = [int64](Get-Prop $new.Data 'FreeBytes')
+    $oS = [int64](Get-Prop $old.Data 'ScannedBytes'); $nS = [int64](Get-Prop $new.Data 'ScannedBytes')
+    $oN = [int64](Get-Prop $old.Data 'ScannedFiles'); $nN = [int64](Get-Prop $new.Data 'ScannedFiles')
+    Write-Host ''
+    if ($oF -gt 0 -and $nF -gt 0) {
+        $c = if ($nF -lt $oF) { 'Red' } else { 'Green' }
+        Say ("Free space   {0,10} -> {1,10}   {2}" -f (Format-Size $oF), (Format-Size $nF), (Format-Delta ($nF - $oF))) $c
+    }
+    if ($oS -gt 0) { Say ("Scanned size {0,10} -> {1,10}   {2}" -f (Format-Size $oS), (Format-Size $nS), (Format-Delta ($nS - $oS))) }
+    if ($oN -gt 0) { Say ("File count   {0,10:N0} -> {1,10:N0}   {2:+#,0;-#,0;0}" -f $oN, $nN, ($nN - $oN)) 'DarkGray' }
+
+    # --- categories ---------------------------------------------------------
+    $oc = @{}; foreach ($c in @(Get-Prop $old.Data 'Categories')) { if ($c) { $oc[[string]$c.Category] = [int64]$c.Bytes } }
+    $nc = @{}; foreach ($c in @(Get-Prop $new.Data 'Categories')) { if ($c) { $nc[[string]$c.Category] = [int64]$c.Bytes } }
+    $allC = @{}; foreach ($k in $oc.Keys) { $allC[$k] = 1 }; foreach ($k in $nc.Keys) { $allC[$k] = 1 }
+    $catRows = @(foreach ($k in $allC.Keys) {
+        $o = [int64]$oc[$k]; $n = [int64]$nc[$k]
+        [pscustomobject]@{ Category=$k; Old=$o; New=$n; Delta=($n - $o) }
+    }) | Sort-Object { [math]::Abs($_.Delta) } -Descending
+    Write-Host ''
+    Write-Host '  By category' -ForegroundColor White
+    if (-not @($catRows | Where-Object { [math]::Abs($_.Delta) -ge 1MB }).Count) { Say 'No category moved by 1 MB or more.' 'DarkGray' }
+    foreach ($r in $catRows) {
+        if ([math]::Abs($r.Delta) -lt 1MB) { continue }
+        $col = if ($r.Delta -gt 0) { 'Yellow' } else { 'Green' }
+        Write-Host ("  {0,-28} {1,10} -> {2,10}   " -f $r.Category, (Format-Size $r.Old), (Format-Size $r.New)) -NoNewline
+        Write-Host (Format-Delta $r.Delta) -ForegroundColor $col
+    }
+
+    # --- folders ------------------------------------------------------------
+    $om = Get-FolderMap -Data $old.Data -Coarse:(-not $fine)
+    $nm = Get-FolderMap -Data $new.Data -Coarse:(-not $fine)
+    $allF = @{}; foreach ($k in $om.Keys) { $allF[$k] = 1 }; foreach ($k in $nm.Keys) { $allF[$k] = 1 }
+    $moved = @(foreach ($k in $allF.Keys) {
+        $o = [int64]$om[$k]; $n = [int64]$nm[$k]; $d = $n - $o
+        if ([math]::Abs($d) -ge $thr) {
+            $state = if ($o -eq 0) { 'new' } elseif ($n -eq 0) { 'gone' } elseif ($d -gt 0) { 'grew' } else { 'shrank' }
+            [pscustomobject]@{ Path=$k; Old=$o; New=$n; Delta=$d; State=$state }
+        }
+    })
+    # Cut the noise of nested folders:
+    #  - a NEW (or GONE) folder is listed once, at its top; its sub-folders
+    #    are new (or gone) by definition.
+    #  - a parent that grew only because one child grew is hidden - keep the
+    #    deepest folder that carries at least 80% of the change.
+    $folderRows = @(foreach ($r in $moved) {
+        $skip = $false
+        foreach ($c in $moved) {
+            if ($c.Path.Length -eq $r.Path.Length) { continue }
+            if ($r.State -in 'new','gone') {
+                if ($c.State -eq $r.State -and
+                    $r.Path.StartsWith($c.Path.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { $skip = $true; break }
+            } elseif ($c.Path.StartsWith($r.Path.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -and
+                      [math]::Sign($c.Delta) -eq [math]::Sign($r.Delta) -and
+                      [math]::Abs($c.Delta) -ge 0.8 * [math]::Abs($r.Delta)) { $skip = $true; break }
+        }
+        if (-not $skip) { $r }
+    })
+    $grew   = @($folderRows | Where-Object { $_.Delta -gt 0 } | Sort-Object Delta -Descending | Select-Object -First $rows)
+    $shrank = @($folderRows | Where-Object { $_.Delta -lt 0 } | Sort-Object Delta | Select-Object -First $rows)
+
+    Write-Host ''
+    Write-Host ("  Folders that changed by {0} or more{1}" -f (Format-Size $thr), $(if ($fine) { '' } else { '  (coarse: an older scan has no folder roll-up)' })) -ForegroundColor White
+    foreach ($set in @(@{ T='grew / appeared'; R=$grew; C='Yellow' }, @{ T='shrank / removed'; R=$shrank; C='Green' })) {
+        if (-not $set.R.Count) { continue }
+        Write-Host ("  {0}" -f $set.T) -ForegroundColor DarkGray
+        foreach ($r in $set.R) {
+            $tag = switch ($r.State) { 'new' { ' NEW ' } 'gone' { ' GONE' } default { '     ' } }
+            Write-Host ("  {0,10}  " -f (Format-Delta $r.Delta)) -ForegroundColor $set.C -NoNewline
+            Write-Host $tag -ForegroundColor Magenta -NoNewline
+            Write-Host ("  {0}  " -f $r.Path) -NoNewline
+            Write-Host ("({0} -> {1})" -f (Format-Size $r.Old), (Format-Size $r.New)) -ForegroundColor DarkGray
+        }
+    }
+    if (-not $grew.Count -and -not $shrank.Count) { Say 'No folder moved past the threshold.' 'DarkGray' }
+    if ($fine -and $oldFloor -gt 0) { Say ("NEW = absent or under {0} in the older scan." -f (Format-Size $oldFloor)) 'DarkGray' }
+
+    # --- big files ----------------------------------------------------------
+    $ol = @{}; foreach ($f in @(Get-Prop $old.Data 'LargestFiles')) { if ($f) { $ol[[string]$f.Path] = [int64]$f.Bytes } }
+    $nl = @{}; foreach ($f in @(Get-Prop $new.Data 'LargestFiles')) { if ($f) { $nl[[string]$f.Path] = [int64]$f.Bytes } }
+    # The list is capped, so "missing" only means something above the smaller
+    # list's cut-off.
+    $oCut = if ($ol.Count -ge 40) { ($ol.Values | Measure-Object -Minimum).Minimum } else { 0 }
+    $nCut = if ($nl.Count -ge 40) { ($nl.Values | Measure-Object -Minimum).Minimum } else { 0 }
+    $fileRows = New-Object System.Collections.Generic.List[object]
+    foreach ($k in $nl.Keys) {
+        if (-not $ol.ContainsKey($k)) { if ($nl[$k] -ge $oCut) { $fileRows.Add([pscustomobject]@{ Path=$k; Old=0L; New=$nl[$k]; Delta=$nl[$k]; State='new' }) } }
+        elseif ([math]::Abs($nl[$k] - $ol[$k]) -ge $thr) { $fileRows.Add([pscustomobject]@{ Path=$k; Old=$ol[$k]; New=$nl[$k]; Delta=($nl[$k]-$ol[$k]); State='changed' }) }
+    }
+    foreach ($k in $ol.Keys) {
+        if (-not $nl.ContainsKey($k) -and $ol[$k] -ge $nCut) { $fileRows.Add([pscustomobject]@{ Path=$k; Old=$ol[$k]; New=0L; Delta=(-$ol[$k]); State='gone' }) }
+    }
+    $fileRows = @($fileRows | Sort-Object { [math]::Abs($_.Delta) } -Descending | Select-Object -First $rows)
+    if ($fileRows.Count) {
+        Write-Host ''
+        Write-Host '  Large files (200 MB+)' -ForegroundColor White
+        foreach ($r in $fileRows) {
+            $col = if ($r.Delta -gt 0) { 'Yellow' } else { 'Green' }
+            $tag = switch ($r.State) { 'new' { ' NEW ' } 'gone' { ' GONE' } default { '     ' } }
+            Write-Host ("  {0,10}  " -f (Format-Delta $r.Delta)) -ForegroundColor $col -NoNewline
+            Write-Host $tag -ForegroundColor Magenta -NoNewline
+            Write-Host ("  {0}" -f $r.Path)
+        }
+    }
+
+    $out = New-Object System.Collections.Specialized.OrderedDictionary
+    $out['Version']     = $script:Version
+    $out['Drive']       = $Drive
+    $out['Base']        = $old.Path
+    $out['BaseAt']      = $old.When.ToString('o')
+    $out['CurrentAt']   = $new.When.ToString('o')
+    $out['Mode']        = if ($fine) { 'fine' } else { 'coarse' }
+    $out['ThresholdBytes'] = [int64]$thr
+    $out['FreeBytesDelta'] = [int64]($nF - $oF)
+    $out['Categories']  = @($catRows)
+    $out['Folders']     = @($grew) + @($shrank)
+    $out['LargeFiles']  = @($fileRows)
+    [void](Write-Json -Object $out -Path $Store.Diff -Depth 5)
+    Write-Host ''
+    Say ("Diff   : {0}" -f $Store.Diff) 'DarkGray'
+    Say 'Read-only. Nothing was changed.' 'Green'
+    Write-Host ''
+}
+
 function Show-Help {
     Write-Host ''
     Write-Host '  DriveWarden ' -NoNewline -ForegroundColor White; Write-Host $script:Version -ForegroundColor DarkGray
@@ -855,11 +1118,13 @@ function Show-Help {
     Write-Host '  plan     ' -NoNewline -ForegroundColor Cyan; Write-Host 'write an explicit action list to plan.json. Read-only.'
     Write-Host '  apply    ' -NoNewline -ForegroundColor Yellow; Write-Host 'execute plan.json. The only verb that writes.'
     Write-Host '  restore  ' -NoNewline -ForegroundColor Cyan; Write-Host 'undo a quarantine from its manifest.'
+    Write-Host '  diff     ' -NoNewline -ForegroundColor Cyan; Write-Host 'what grew, shrank or appeared since the last scan. Read-only.'
     Write-Host ''
     Write-Host '  .\DriveWarden.ps1 scan -Drive D:' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 search -Name "*.iso" -MinMB 500' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 plan -Drive D: -Mode Quarantine' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 apply -Drive D: -Execute' -ForegroundColor DarkGray
+    Write-Host '  .\DriveWarden.ps1 diff -Drive C:' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -869,6 +1134,7 @@ switch ($Command) {
     'plan'    { Invoke-Plan }
     'apply'   { Invoke-Apply }
     'restore' { Invoke-Restore }
+    'diff'    { Invoke-Diff }
     'report'  {
         $Store = Get-Paths -D $Drive
         if (-not (Test-Path -LiteralPath $Store.Scan)) { throw "No scan for $Drive." }

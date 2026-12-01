@@ -35,7 +35,7 @@ machines that is several gigabytes you will not be told about.
 
 ---
 
-## The five verbs
+## The six verbs
 
 | Verb | Writes? | What it does |
 |---|---|---|
@@ -44,6 +44,7 @@ machines that is several gigabytes you will not be told about.
 | `plan` | no | Turns duplicate sets into an explicit action list in `plan-<drive>.json`. |
 | `apply` | **yes** | Executes a plan. The only verb that changes anything. |
 | `restore` | yes | Puts back everything a quarantine apply moved. |
+| `diff` | no | Compares the latest scan with the previous one: which categories, folders and big files grew, shrank, appeared or vanished. |
 
 Everything lands in `%USERPROFILE%\DriveWarden\` unless you pass `-DataDir`.
 
@@ -116,6 +117,27 @@ Send whole folders to quarantine regardless of duplicate status:
 ```powershell
 .\DriveWarden.ps1 restore -Manifest "D:\_DriveWarden_Quarantine\20260920-130000\manifest.json" -Execute
 ```
+
+### Diff: what changed since last time
+
+Every `scan` keeps the scan it replaces in `DriveWarden\history\` (the last 12 per drive, small JSON only, never the big index). `diff` compares the current scan with the newest one there:
+
+```powershell
+.\DriveWarden.ps1 diff -Drive C:                        # vs the previous scan
+.\DriveWarden.ps1 diff -Drive C: -MinMB 200 -Top 10     # only big moves
+.\DriveWarden.ps1 diff -Drive C: -Against "$env:USERPROFILE\DriveWarden\history\scan-C-20260920-121445.json"
+```
+
+It reports:
+
+- **Free space and total size**, before and after.
+- **Categories** that grew or shrank.
+- **Folders** that changed by `-MinMB` or more (default 50 MB), marked `NEW` / `GONE`. A parent folder that only grew because one child grew is hidden, so you see the folder that actually changed (`...\Microsoft\Copilot`, not `C:\Program Files (x86)`).
+- **Large files** (200 MB+) that appeared, vanished or changed size, such as a page file or hibernation file that moved or grew.
+
+This is how you catch things that come back without asking: an app reinstalled by an update, a cache growing back, a game patch.
+
+Scans from 1.1.0 onwards store a folder roll-up five levels deep, so the folder view is exact. If either side is an older scan, `diff` falls back to each category's top folders and says it is in coarse mode. The result is also written to `diff-<drive>.json`.
 
 ---
 
@@ -281,6 +303,8 @@ one you are actually using is the one something has written to lately.
 | `scan-<drive>.json` | category totals, largest files, duplicate sets |
 | `plan-<drive>.json` | the action list — read this before `apply` |
 | `report-<drive>.html` | the dashboard, opened automatically after a scan |
+| `diff-<drive>.json` | the last `diff` result |
+| `history\scan-<drive>-<stamp>.json` | previous scans, kept for `diff` |
 | `<drive>\_DriveWarden_Quarantine\<stamp>\manifest.json` | restore data |
 
 ---
