@@ -35,7 +35,7 @@ machines that is several gigabytes you will not be told about.
 
 ---
 
-## The six verbs
+## The seven verbs
 
 | Verb | Writes? | What it does |
 |---|---|---|
@@ -45,6 +45,7 @@ machines that is several gigabytes you will not be told about.
 | `apply` | **yes** | Executes a plan. The only verb that changes anything. |
 | `restore` | yes | Puts back everything a quarantine apply moved. |
 | `diff` | no | Compares the latest scan with the previous one: which categories, folders and big files grew, shrank, appeared or vanished. |
+| `check` | no | The watchlist on its own, in seconds: GPU driver bugs, known space hogs, SSD health, and which processes write the most. Every `scan` runs it too. |
 
 Everything lands in `%USERPROFILE%\DriveWarden\` unless you pass `-DataDir`.
 
@@ -135,9 +136,27 @@ It reports:
 - **Folders** that changed by `-MinMB` or more (default 50 MB), marked `NEW` / `GONE`. A parent folder that only grew because one child grew is hidden, so you see the folder that actually changed (`...\Microsoft\Copilot`, not `C:\Program Files (x86)`).
 - **Large files** (200 MB+) that appeared, vanished or changed size, such as a page file or hibernation file that moved or grew.
 
+It also compares the watchlist (below), so you see when a known space hog grows back.
+
 This is how you catch things that come back without asking: an app reinstalled by an update, a cache growing back, a game patch.
 
 Scans from 1.1.0 onwards store a folder roll-up five levels deep, so the folder view is exact. If either side is an older scan, `diff` falls back to each category's top folders and says it is in coarse mode. The result is also written to `diff-<drive>.json`.
+
+### Check: the watchlist
+
+```powershell
+.\DriveWarden.ps1 check              # C:, takes a few seconds
+.\DriveWarden.ps1 check -Drive D:
+```
+
+Some space and wear problems have a known cause, so DriveWarden looks for them directly on every `scan`, and on its own with `check`:
+
+- **GPU driver bugs.** It reads your GPU driver versions and flags releases with publicly reported disk bugs. In Nov 2026, GeForce **621.14 / 621.24** were reported to make `NVDisplay.Container.exe` rewrite `nvlog.nvlgstg` nonstop at idle, up to about 30 GB/h of SSD writes. AMD Adrenalin **26.10.1 / 26.10.2** had a similar idle-write bug, fixed in 26.11.1 / 26.11.2. An Intel IGSDS log was reported to grow past 300 GB on Core Ultra Series 2 systems. The log files themselves are watched too.
+- **Known space hogs.** GPU shader caches and installer leftovers, old GPU driver packages left in DriverStore, the Copilot app that Edge and Windows updates install silently, old Edge versions, page and hibernation files, the Windows Update cache, crash dumps, temp, VS Code leftovers, npm cache, and Playwright/Puppeteer browsers. Each row says why it is watched and what to do.
+- **SSD health.** Health status for every disk. Run it elevated to also get the wear percentage.
+- **Who is writing.** The processes that have written the most since they started, with a per-hour rate. A steady GB-per-hour rate at idle is what the GPU driver bugs looked like. The count is all write I/O, not only disk.
+
+The watchlist is a plain table near the top of the script (`$script:Watch`, `$script:BadDrivers`). Add a row to watch something new. `check` changes nothing; the result goes to `check-<drive>.json`, and with `scan` into the report.
 
 ---
 
@@ -304,6 +323,7 @@ one you are actually using is the one something has written to lately.
 | `plan-<drive>.json` | the action list — read this before `apply` |
 | `report-<drive>.html` | the dashboard, opened automatically after a scan |
 | `diff-<drive>.json` | the last `diff` result |
+| `check-<drive>.json` | the last `check` result |
 | `history\scan-<drive>-<stamp>.json` | previous scans, kept for `diff` |
 | `<drive>\_DriveWarden_Quarantine\<stamp>\manifest.json` | restore data |
 

@@ -6,3 +6,4 @@ report-*.html
 _DriveWarden_Quarantine/
 diff-*.json
 history/
+check-*.json

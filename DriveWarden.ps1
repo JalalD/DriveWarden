@@ -20,6 +20,11 @@
         diff     compare the latest scan with the previous one (or any older
                  scan file) - which categories, folders and big files grew,
                  shrank, appeared or vanished. Changes nothing.
+        check    the watchlist on its own, in seconds: known drive eaters
+                 (GPU driver logs and caches, Copilot, old Edge versions, dev
+                 caches...), GPU driver versions with known disk bugs, SSD
+                 health, and the processes writing most to disk. Every scan
+                 runs it too. Changes nothing.
 
     plan.json is the contract: every path that would be touched is named in it,
     and you are meant to read it before running apply.
@@ -36,6 +41,8 @@
 .EXAMPLE
     .\DriveWarden.ps1 restore -Manifest "D:\_DriveWarden_Quarantine\20260920-130000\manifest.json" -Execute
 .EXAMPLE
+    .\DriveWarden.ps1 check
+.EXAMPLE
     .\DriveWarden.ps1 diff -Drive C:
 .EXAMPLE
     .\DriveWarden.ps1 diff -Drive C: -Against "$env:USERPROFILE\DriveWarden\history\scan-C-20260920-121445.json" -MinMB 200
@@ -43,7 +50,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet('scan','search','plan','apply','restore','report','diff','help')]
+    [ValidateSet('scan','search','plan','apply','restore','report','diff','check','help')]
     [string]$Command = 'help',
 
     [ValidatePattern('^[A-Za-z]:$')]
@@ -83,7 +90,7 @@ param(
 $ErrorActionPreference = 'Continue'
 $script:TopGiven = $PSBoundParameters.ContainsKey('Top')
 $script:Start   = Get-Date
-$script:Version = '1.1.0'
+$script:Version = '1.2.0'
 # Folder roll-up stored in every scan so `diff` can say exactly which folder
 # grew. Depth 5 reaches e.g. C:\Users\me\AppData\Local\<app>.
 $script:FolderDepth = 5
@@ -114,6 +121,7 @@ function Get-Paths {
         Plan   = Join-Path $DataDir "plan-$d.json"
         Report = Join-Path $DataDir "report-$d.html"
         Diff   = Join-Path $DataDir "diff-$d.json"
+        Check  = Join-Path $DataDir "check-$d.json"
         History= Join-Path $DataDir 'history'
         Letter = $d
     }
@@ -231,6 +239,272 @@ function Test-Protected {
     $low = $Path.ToLowerInvariant()
     foreach ($p in $script:NeverTouch) { if ($low -match $p) { return $true } }
     $false
+}
+
+# ============================================================================
+# Watchlist - known things that eat or wear a system drive.
+# Checked by every scan and by the quick `check` verb. It is data, not code:
+# add a row to extend it. Paths take %ENV% variables and a wildcard in the
+# last segment. Only paths on the drive being checked are looked at.
+#   WarnMB        warn when the total reaches this size
+#   WarnIfPresent warn when it exists at all
+#   MaxItems      warn when more than this many matches (each >= MinItemMB)
+#   DirsOnly      match folders only
+#   InfoOnly      never warn, just report the size
+# ============================================================================
+
+$script:Watch = @(
+    @{ Id='nvidia-nvlog'; Group='GPU driver'; Name='NVIDIA Display Container log (nvlog.nvlgstg)'
+       Paths=@('%ProgramData%\NVIDIA Corporation\nvtopps\nct\nvlog.nvlgstg'); WarnMB=100
+       Why='GeForce 621.14 / 621.24 were reported (Nov 2026) to rewrite this file nonstop at idle - up to ~30 GB/h of SSD writes. Workaround: stop the "NVIDIA Display Container LS" service, delete the file, start the service; or change driver.' }
+    @{ Id='nvidia-shadercache'; Group='GPU driver'; Name='NVIDIA shader cache'
+       Paths=@('%LOCALAPPDATA%\NVIDIA\DXCache','%LOCALAPPDATA%\NVIDIA\GLCache','%LOCALAPPDATA%\NVIDIA\OptixCache','%ProgramData%\NVIDIA Corporation\NV_Cache'); WarnMB=2048
+       Why='Rebuilds itself. Safe to clear with games closed; NVIDIA Control Panel > Shader Cache Size caps it.' }
+    @{ Id='nvidia-installer'; Group='GPU driver'; Name='NVIDIA installer leftovers'
+       Paths=@('%SystemDrive%\NVIDIA','%ProgramData%\NVIDIA Corporation\Downloader','%ProgramFiles%\NVIDIA Corporation\Installer2'); WarnMB=1024
+       Why='Extracted driver packages kept after an install. C:\NVIDIA and Downloader are safe to delete.' }
+    @{ Id='amd-eeu'; Group='GPU driver'; Name='AMD External Events dumps'
+       Paths=@('%SystemRoot%\System32\AMD\EEUDumps'); WarnMB=100
+       Why='Adrenalin 26.10.1 / 26.10.2 wrote constantly at idle through atieclxx.exe. Fixed in 26.11.1 (RX 7000+) and 26.11.2 (RX 5000/6000 on Windows 10).' }
+    @{ Id='amd-cache'; Group='GPU driver'; Name='AMD shader cache and installer leftovers'
+       Paths=@('%LOCALAPPDATA%\AMD\DxCache','%LOCALAPPDATA%\AMD\DxcCache','%LOCALAPPDATA%\AMD\VkCache','%SystemDrive%\AMD'); WarnMB=2048
+       Why='Shader caches rebuild themselves; C:\AMD holds extracted installers and is safe to delete.' }
+    @{ Id='intel-igsds'; Group='GPU driver'; Name='Intel IGSDS service log'
+       Paths=@('%ProgramData%\Intel\IGSDS'); WarnMB=500
+       Why='Reported to grow past 300 GB (igsds_log_Integrated.txt) on Core Ultra Series 2 systems.' }
+    @{ Id='nvidia-driverstore'; Group='GPU driver'; Name='NVIDIA display driver packages in DriverStore'
+       Paths=@('%SystemRoot%\System32\DriverStore\FileRepository\nv*.inf_amd64_*'); DirsOnly=$true; MinItemMB=300; MaxItems=1
+       Why='Every driver update can leave the previous package behind (~1-3 GB each). List with "pnputil /enum-drivers"; remove an old one with "pnputil /delete-driver oemNN.inf" (admin).' }
+    @{ Id='amd-driverstore'; Group='GPU driver'; Name='AMD display driver packages in DriverStore'
+       Paths=@('%SystemRoot%\System32\DriverStore\FileRepository\u0*.inf_amd64_*'); DirsOnly=$true; MinItemMB=300; MaxItems=1
+       Why='Every driver update can leave the previous package behind. List with "pnputil /enum-drivers"; remove an old one with "pnputil /delete-driver oemNN.inf" (admin).' }
+    @{ Id='intel-driverstore'; Group='GPU driver'; Name='Intel graphics driver packages in DriverStore'
+       Paths=@('%SystemRoot%\System32\DriverStore\FileRepository\iigd_dch.inf_amd64_*'); DirsOnly=$true; MinItemMB=300; MaxItems=1
+       Why='Every driver update can leave the previous package behind. List with "pnputil /enum-drivers"; remove an old one with "pnputil /delete-driver oemNN.inf" (admin).' }
+    @{ Id='win-pagefiles'; Group='Windows'; Name='Page file, hibernation file, swap file'
+       Paths=@('%SystemDrive%\pagefile.sys','%SystemDrive%\hiberfil.sys','%SystemDrive%\swapfile.sys'); InfoOnly=$true
+       Why='Sized by Windows. A page file appearing on this drive can take several GB in one go.' }
+    @{ Id='win-update-cache'; Group='Windows'; Name='Windows Update download cache'
+       Paths=@('%SystemRoot%\SoftwareDistribution\Download'); WarnMB=2048
+       Why='Disk Cleanup > Clean up system files > Windows Update Cleanup.' }
+    @{ Id='crash-dumps'; Group='Windows'; Name='Crash dumps and error reports'
+       Paths=@('%SystemRoot%\MEMORY.DMP','%SystemRoot%\Minidump','%LOCALAPPDATA%\CrashDumps','%ProgramData%\Microsoft\Windows\WER'); WarnMB=1024
+       Why='Safe to delete once you no longer need to investigate a crash.' }
+    @{ Id='temp'; Group='Windows'; Name='Temp folders'
+       Paths=@('%TEMP%','%SystemRoot%\Temp'); WarnMB=1024
+       Why='Delete what is not in use (Disk Cleanup, or Settings > Storage > Temporary files).' }
+    @{ Id='copilot-app'; Group='Apps'; Name='Microsoft Copilot app'
+       Paths=@('%ProgramFiles(x86)%\Microsoft\Copilot'); WarnIfPresent=$true
+       Why='Installed silently by Edge / Windows updates (~3 GB). Uninstall from Settings > Apps if you do not use it - and watch for it coming back.' }
+    @{ Id='edge-old-versions'; Group='Apps'; Name='Microsoft Edge versions on disk'
+       Paths=@('%ProgramFiles(x86)%\Microsoft\EdgeCore\1*','%ProgramFiles(x86)%\Microsoft\Edge\Application\1*'); DirsOnly=$true; MinItemMB=100; MaxItems=2
+       Why='Edge keeps the previous version until it fully restarts. Close every Edge window (and the tray icon) once.' }
+    @{ Id='vscode-orphans'; Group='Developer'; Name='VS Code half-removed extension folders'
+       Paths=@('%USERPROFILE%\.vscode\extensions\.*'); DirsOnly=$true; WarnMB=100
+       Why='Hidden ".<guid>" folders are leftovers of interrupted extension updates. Safe to delete with VS Code closed.' }
+    @{ Id='vscode-vsix'; Group='Developer'; Name='VS Code downloaded extension installers'
+       Paths=@('%APPDATA%\Code\CachedExtensionVSIXs'); WarnMB=500
+       Why='Installer copies of extensions that are already installed. Safe to empty with VS Code closed.' }
+    @{ Id='npm-cache'; Group='Developer'; Name='npm download cache'
+       Paths=@('%LOCALAPPDATA%\npm-cache\_cacache'); WarnMB=1024
+       Why='"npm cache clean --force", or empty _cacache only. Leave _npx alone while npx-launched tools are running.' }
+    @{ Id='browser-automation'; Group='Developer'; Name='Playwright / Puppeteer browser downloads'
+       Paths=@('%LOCALAPPDATA%\ms-playwright','%LOCALAPPDATA%\ms-playwright-mcp','%USERPROFILE%\.cache\puppeteer'); WarnMB=1536
+       Why='Full browser builds per version. Old versions are safe to delete; tools re-download what they need.' }
+)
+
+# Driver releases with publicly reported disk bugs. Matched against the
+# GeForce-style version (582.78) derived from the Windows driver version.
+$script:BadDrivers = @(
+    @{ Vendor='NVIDIA'; Version='621.14'; Why='Reported to rewrite nvlog.nvlgstg nonstop at idle (heavy SSD writes).' }
+    @{ Vendor='NVIDIA'; Version='621.24'; Why='Reported to rewrite nvlog.nvlgstg nonstop at idle (up to ~30 GB/h of SSD writes).' }
+)
+
+# Processes always listed in the writers table, plus anything that wrote 1 GB+.
+$script:WatchProcesses = @('nvdisplay.container.exe','nvcontainer.exe','atieclxx.exe','amdrsserv.exe')
+$script:WriteWarnPerHour = 1GB
+
+function Get-TreeBytes {
+    param([string]$Path)
+    $t = 0L
+    $st = New-Object System.Collections.Stack
+    $st.Push($Path)
+    while ($st.Count -gt 0) {
+        $d = $st.Pop()
+        try { $di = New-Object System.IO.DirectoryInfo($d) } catch { continue }
+        try { foreach ($s in $di.EnumerateDirectories()) { if (-not ($s.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $st.Push($s.FullName) } } } catch {}
+        try { foreach ($f in $di.EnumerateFiles()) { $t += $f.Length } } catch {}
+    }
+    $t
+}
+
+function Resolve-WatchTarget {
+    # Lists matches by enumerating the parent folder rather than Test-Path:
+    # without admin rights Test-Path says pagefile.sys / hiberfil.sys do not
+    # exist, but enumeration still sees them and their size.
+    param([string]$Pattern, [switch]$DirsOnly)
+    $p = [Environment]::ExpandEnvironmentVariables($Pattern).TrimEnd('\')
+    $i = $p.LastIndexOf('\')
+    if ($i -lt 2) { return }
+    $parent = $p.Substring(0, $i); if ($parent.Length -eq 2) { $parent += '\' }
+    $leaf   = $p.Substring($i + 1)
+    try { $di = New-Object System.IO.DirectoryInfo($parent); if (-not $di.Exists) { return } } catch { return }
+    try {
+        foreach ($e in $di.EnumerateFileSystemInfos($leaf)) {
+            if ($e -is [System.IO.DirectoryInfo]) {
+                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                [pscustomobject]@{ Path=$e.FullName; Bytes=[int64](Get-TreeBytes $e.FullName) }
+            } elseif (-not $DirsOnly) {
+                [pscustomobject]@{ Path=$e.FullName; Bytes=[int64]$e.Length }
+            }
+        }
+    } catch {}
+}
+
+function Invoke-Watch {
+    param([string]$D)
+    $root  = ($D.TrimEnd(':') + ':\').ToLowerInvariant()
+    $isSys = ($env:SystemDrive.TrimEnd('\') + '\').ToLowerInvariant() -eq $root
+    $w = New-Object System.Collections.Specialized.OrderedDictionary
+    $w['CheckedAt'] = (Get-Date).ToString('o')
+    $w['Drive']     = $D
+    $w['Elevated']  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+    # --- GPU drivers (machine-wide; reported with the system drive) ----------
+    $gpus = New-Object System.Collections.Generic.List[object]
+    if ($isSys) {
+        try {
+            foreach ($v in @(Get-CimInstance Win32_VideoController -ErrorAction Stop)) {
+                $raw = [string]$v.DriverVersion; $ver = $raw; $vendor = 'Other'
+                if ($v.Name -match 'NVIDIA') {
+                    $vendor = 'NVIDIA'
+                    $dg = $raw -replace '\D', ''
+                    if ($dg.Length -ge 5) { $x = $dg.Substring($dg.Length - 5); $ver = '{0}.{1}' -f $x.Substring(0,3), $x.Substring(3) }
+                } elseif ($v.Name -match 'AMD|Radeon') { $vendor = 'AMD' } elseif ($v.Name -match 'Intel') { $vendor = 'Intel' }
+                $bad = @($script:BadDrivers | Where-Object { $_.Vendor -eq $vendor -and $_.Version -eq $ver })
+                $gpus.Add([pscustomobject]@{ Name=[string]$v.Name; Vendor=$vendor; Driver=$ver; WindowsVersion=$raw
+                    Status=$(if ($bad.Count) { 'warn' } else { 'ok' }); Note=$(if ($bad.Count) { $bad[0].Why } else { '' }) })
+            }
+        } catch {}
+    }
+    $w['Gpus'] = $gpus.ToArray()
+
+    # --- physical disks ------------------------------------------------------
+    $disks = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($pd in @(Get-PhysicalDisk -ErrorAction Stop)) {
+            $wear = $null; $poh = $null; $temp = $null
+            try { $rc = $pd | Get-StorageReliabilityCounter -ErrorAction Stop; $wear = $rc.Wear; $poh = $rc.PowerOnHours; $temp = $rc.Temperature } catch {}
+            $st = 'ok'
+            if ([string]$pd.HealthStatus -ne 'Healthy') { $st = 'warn' }
+            if ($null -ne $wear -and $wear -ge 80) { $st = 'warn' }
+            $disks.Add([pscustomobject]@{ Name=[string]$pd.FriendlyName; Media=[string]$pd.MediaType; Bus=[string]$pd.BusType
+                Health=[string]$pd.HealthStatus; WearPercent=$wear; PowerOnHours=$poh; TemperatureC=$temp; Status=$st })
+        }
+    } catch {}
+    $w['Disks'] = $disks.ToArray()
+
+    # --- known drive eaters --------------------------------------------------
+    $checks = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $script:Watch) {
+        $found = @(foreach ($pat in $e.Paths) {
+            $exp = [Environment]::ExpandEnvironmentVariables($pat)
+            if (-not $exp.ToLowerInvariant().StartsWith($root)) { continue }
+            Resolve-WatchTarget -Pattern $pat -DirsOnly:([bool]$e.DirsOnly)
+        })
+        if (-not $found.Count) { continue }
+        $bytes = [int64](($found | Measure-Object -Property Bytes -Sum).Sum)
+        $min   = if ($e.MinItemMB) { [int64]$e.MinItemMB * 1MB } else { 0L }
+        $count = @($found | Where-Object { $_.Bytes -ge $min }).Count
+        $status = 'ok'
+        if ($e.WarnIfPresent -and $bytes -gt 0) { $status = 'warn' }
+        if ($e.WarnMB -and $bytes -ge ([int64]$e.WarnMB * 1MB)) { $status = 'warn' }
+        if ($e.MaxItems -and $count -gt $e.MaxItems) { $status = 'warn' }
+        if ($e.InfoOnly) { $status = 'info' }
+        $checks.Add([pscustomobject]@{ Id=$e.Id; Group=$e.Group; Name=$e.Name; Bytes=$bytes; Items=$count; Status=$status; Why=$e.Why
+            Paths=@($found | Sort-Object Bytes -Descending | Select-Object -First 6 | ForEach-Object { $_.Path }) })
+    }
+    $w['Checks'] = $checks.ToArray()
+
+    # --- who is writing to disk ----------------------------------------------
+    $writers = New-Object System.Collections.Generic.List[object]
+    if ($isSys) {
+        try {
+            $now = Get-Date
+            $rows = foreach ($p in @(Get-CimInstance Win32_Process -ErrorAction Stop)) {
+                if (-not $p.CreationDate -or $p.WriteTransferCount -le 0) { continue }
+                $h = ($now - $p.CreationDate).TotalHours
+                if ($h -le 0) { continue }
+                [pscustomobject]@{ Process=[string]$p.Name; Pid=[int]$p.ProcessId; WrittenBytes=[int64]$p.WriteTransferCount
+                    Hours=[math]::Round($h, 1); PerHourBytes=[int64]($p.WriteTransferCount / $h); Status='ok' }
+            }
+            foreach ($r in @($rows | Where-Object { $script:WatchProcesses -contains $_.Process.ToLowerInvariant() -or $_.WrittenBytes -ge 1GB } |
+                             Sort-Object WrittenBytes -Descending | Select-Object -First 10)) {
+                if ($r.Hours -ge 1 -and $r.PerHourBytes -ge $script:WriteWarnPerHour) { $r.Status = 'warn' }
+                $writers.Add($r)
+            }
+        } catch {}
+    }
+    $w['Writers'] = $writers.ToArray()
+
+    $w['Warnings'] = [int](@($gpus | Where-Object { $_.Status -eq 'warn' }).Count + @($disks | Where-Object { $_.Status -eq 'warn' }).Count +
+                           @($checks | Where-Object { $_.Status -eq 'warn' }).Count + @($writers | Where-Object { $_.Status -eq 'warn' }).Count)
+    $w
+}
+
+function Show-Watch {
+    param($W)
+    Write-Host ''
+    Write-Host '  Watchlist - known drive eaters and drive wearers' -ForegroundColor White
+    foreach ($g in @($W.Gpus)) {
+        $c = if ($g.Status -eq 'warn') { 'Yellow' } else { 'Gray' }
+        Say ("GPU   {0}  driver {1}" -f $g.Name, $g.Driver) $c
+        if ($g.Note) { Say ("      ! {0}" -f $g.Note) 'Yellow' }
+    }
+    foreach ($d in @($W.Disks)) {
+        $c = if ($d.Status -eq 'warn') { 'Yellow' } else { 'Gray' }
+        $wear = if ($null -ne $d.WearPercent) { "wear $($d.WearPercent)%" } else { 'wear: run elevated to read' }
+        Say ("Disk  {0}  {1} {2}  {3}  {4}" -f $d.Name, $d.Media, $d.Bus, $d.Health, $wear) $c
+    }
+    $chk = @($W.Checks)
+    if ($chk.Count) {
+        Write-Host ''
+        foreach ($k in ($chk | Sort-Object @{ e={ if ($_.Status -eq 'warn') { 0 } else { 1 } } }, @{ e={ $_.Bytes }; Descending=$true })) {
+            $tag = switch ($k.Status) { 'warn' { 'WARN' } 'info' { 'info' } default { ' ok ' } }
+            $col = switch ($k.Status) { 'warn' { 'Yellow' } 'info' { 'DarkGray' } default { 'Green' } }
+            $cnt = if ($k.Items -gt 1) { "  ($($k.Items) items)" } else { '' }
+            Write-Host ("  [{0}] {1,10}  {2}{3}" -f $tag, (Format-Size $k.Bytes), $k.Name, $cnt) -ForegroundColor $col
+            if ($k.Status -eq 'warn') {
+                Say ("              {0}" -f $k.Why) 'DarkYellow'
+                foreach ($pp in @($k.Paths | Select-Object -First 3)) { Say ("              {0}" -f $pp) 'DarkGray' }
+            }
+        }
+    }
+    $wr = @($W.Writers)
+    if ($wr.Count) {
+        Write-Host ''
+        Say 'Biggest writers since they started (all write I/O, not only this disk):' 'White'
+        foreach ($r in $wr) {
+            $col = if ($r.Status -eq 'warn') { 'Yellow' } else { 'Gray' }
+            Say ("{0,-28} {1,10} in {2,6:N1} h   ~{3}/h" -f $r.Process, (Format-Size $r.WrittenBytes), $r.Hours, (Format-Size $r.PerHourBytes)) $col
+        }
+    }
+    Write-Host ''
+    if ($W.Warnings) { Say ("{0} watchlist warning(s)." -f $W.Warnings) 'Yellow' } else { Say 'Watchlist: nothing flagged.' 'Green' }
+}
+
+function Invoke-Check {
+    $Store = Get-Paths -D $Drive
+    if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null }
+    Write-Host ''
+    Write-Host ("  DriveWarden check - {0}\  (read-only)" -f $Drive) -ForegroundColor White
+    Write-Host   '  ==================================' -ForegroundColor White
+    $w = Invoke-Watch -D $Drive
+    Show-Watch -W $w
+    [void](Write-Json -Object $w -Path $Store.Check -Depth 6)
+    Say ("Check  : {0}" -f $Store.Check) 'DarkGray'
+    Say 'Read-only. Nothing was changed.' 'Green'
+    Write-Host ''
 }
 
 # ============================================================================
@@ -380,6 +654,10 @@ function Invoke-Scan {
         Say ("{0:N0} duplicate sets, {1} recoverable" -f $dupes.Count, (Format-Size $wasted))
     }
 
+    # --- watchlist ----------------------------------------------------------
+    Step 'Watchlist ...'
+    $watch = Invoke-Watch -D $Drive
+
     # --- summary ------------------------------------------------------------
     $cats = @(
         $catBytes.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object {
@@ -434,6 +712,7 @@ function Invoke-Scan {
     $scan['FolderSizesDepth']      = [int]$script:FolderDepth
     $scan['FolderSizesFloorBytes'] = [int64]$script:FolderFloor
     $scan['FolderSizes']           = $folderSizes
+    $scan['Watchlist']             = $watch
     Save-ScanHistory -Store $Store
     [void](Write-Json -Object $scan -Path $Store.Scan)
 
@@ -444,6 +723,7 @@ function Invoke-Scan {
     foreach ($c in $cats) {
         Write-Host ("  {0,-28} {1,10}  {2,5}%  {3,9:N0} files" -f $c.Category, (Format-Size $c.Bytes), $c.Percent, $c.Files)
     }
+    Show-Watch -W $watch
     Write-Host ''
     Say ("Report : {0}" -f $Store.Report) 'Cyan'
     Say ("Index  : {0}" -f $Store.Index) 'DarkGray'
@@ -867,6 +1147,35 @@ code{background:#12161d;padding:2px 6px;border-radius:4px;font-size:12px;color:#
         [void]$sb.AppendLine('</div>')
     }
 
+    # watchlist
+    $wl = $Scan['Watchlist']
+    if ($wl) {
+        [void]$sb.AppendLine('<h2>Watchlist &mdash; known drive eaters and drive wearers</h2>')
+        foreach ($g in @($wl.Gpus)) {
+            $cls = if ($g.Status -eq 'warn') { 'note bad' } else { 'note' }
+            [void]$sb.AppendLine("<div class='$cls'><strong>GPU</strong> $(Enc $g.Name) &middot; driver $(Enc $g.Driver)$(if ($g.Note) { ' &mdash; ' + (Enc $g.Note) })</div>")
+        }
+        foreach ($d in @($wl.Disks)) {
+            $wear = if ($null -ne $d.WearPercent) { "wear $($d.WearPercent)%" } else { 'wear: run elevated to read' }
+            [void]$sb.AppendLine("<div class='sm'>Disk: $(Enc $d.Name) &middot; $(Enc $d.Media) $(Enc $d.Bus) &middot; $(Enc $d.Health) &middot; $wear</div>")
+        }
+        [void]$sb.AppendLine('<table><tr><th>Status</th><th>Item</th><th class="num">Size</th><th>Why it is watched / what to do</th></tr>')
+        foreach ($k in @($wl.Checks | Sort-Object @{ e={ if ($_.Status -eq 'warn') { 0 } else { 1 } } }, @{ e={ $_.Bytes }; Descending=$true })) {
+            $tag = switch ($k.Status) { 'warn' { "<span class='tag p'>warn</span>" } 'info' { "<span class='tag'>info</span>" } default { "<span class='tag'>ok</span>" } }
+            $paths = (@($k.Paths) | Select-Object -First 3 | ForEach-Object { "<div class='path'>$(Enc $_)</div>" }) -join ''
+            [void]$sb.AppendLine("<tr><td>$tag</td><td><strong>$(Enc $k.Name)</strong>$paths</td><td class='num'>$(Format-Size $k.Bytes)</td><td class='sm'>$(Enc $k.Why)</td></tr>")
+        }
+        [void]$sb.AppendLine('</table>')
+        if (@($wl.Writers).Count) {
+            [void]$sb.AppendLine('<table><tr><th>Biggest writers since they started</th><th class="num">Written</th><th class="num">Hours</th><th class="num">Per hour</th></tr>')
+            foreach ($r in @($wl.Writers)) {
+                $sty = if ($r.Status -eq 'warn') { " style='color:var(--warn)'" } else { '' }
+                [void]$sb.AppendLine("<tr$sty><td>$(Enc $r.Process)</td><td class='num'>$(Format-Size $r.WrittenBytes)</td><td class='num'>$($r.Hours)</td><td class='num'>$(Format-Size $r.PerHourBytes)</td></tr>")
+            }
+            [void]$sb.AppendLine("</table><div class='sm'>All write I/O a process has done since it started, so it includes more than this disk. A steady rate in the GB per hour while idle is the pattern behind the 2026 GPU driver bugs.</div>")
+        }
+    }
+
     # largest
     [void]$sb.AppendLine('<h2>Largest files</h2><table><tr><th>Path</th><th>Category</th><th class="num">Size</th><th>Modified</th></tr>')
     foreach ($f in @($Scan['LargestFiles'])) {
@@ -1088,6 +1397,37 @@ function Invoke-Diff {
         }
     }
 
+    # --- watchlist ----------------------------------------------------------
+    $wRows = @()
+    $ow = Get-Prop $old.Data 'Watchlist'; $nw = Get-Prop $new.Data 'Watchlist'
+    if ($nw -and -not $ow) {
+        Write-Host ''
+        Say 'Watchlist: the older scan predates it - the next diff will compare it.' 'DarkGray'
+    }
+    if ($ow -and $nw) {
+        $oc2 = @{}; foreach ($k in @(Get-Prop $ow 'Checks')) { if ($k) { $oc2[[string]$k.Id] = $k } }
+        $nc2 = @{}; foreach ($k in @(Get-Prop $nw 'Checks')) { if ($k) { $nc2[[string]$k.Id] = $k } }
+        $ids = @{}; foreach ($k in $oc2.Keys) { $ids[$k] = 1 }; foreach ($k in $nc2.Keys) { $ids[$k] = 1 }
+        $wRows = @(foreach ($id in $ids.Keys) {
+            $o = $oc2[$id]; $n = $nc2[$id]
+            $ob = if ($o) { [int64]$o.Bytes } else { 0L }; $nb = if ($n) { [int64]$n.Bytes } else { 0L }
+            $os = if ($o) { [string]$o.Status } else { '-' }; $ns = if ($n) { [string]$n.Status } else { '-' }
+            if ([math]::Abs($nb - $ob) -ge 1MB -or $os -ne $ns) {
+                [pscustomobject]@{ Id=$id; Name=$(if ($n) { $n.Name } else { $o.Name }); Old=$ob; New=$nb; Delta=($nb - $ob); OldStatus=$os; NewStatus=$ns }
+            }
+        }) | Sort-Object { [math]::Abs($_.Delta) } -Descending
+        if ($wRows.Count) {
+            Write-Host ''
+            Write-Host '  Watchlist' -ForegroundColor White
+            foreach ($r in $wRows) {
+                $col = if ($r.NewStatus -eq 'warn') { 'Yellow' } elseif ($r.Delta -lt 0) { 'Green' } else { 'Gray' }
+                $st  = if ($r.OldStatus -ne $r.NewStatus) { "  [$($r.OldStatus) -> $($r.NewStatus)]" } else { '' }
+                Write-Host ("  {0,10}  " -f (Format-Delta $r.Delta)) -ForegroundColor $col -NoNewline
+                Write-Host ("{0}  ({1} -> {2}){3}" -f $r.Name, (Format-Size $r.Old), (Format-Size $r.New), $st)
+            }
+        }
+    }
+
     $out = New-Object System.Collections.Specialized.OrderedDictionary
     $out['Version']     = $script:Version
     $out['Drive']       = $Drive
@@ -1100,6 +1440,7 @@ function Invoke-Diff {
     $out['Categories']  = @($catRows)
     $out['Folders']     = @($grew) + @($shrank)
     $out['LargeFiles']  = @($fileRows)
+    $out['Watchlist']   = @($wRows)
     [void](Write-Json -Object $out -Path $Store.Diff -Depth 5)
     Write-Host ''
     Say ("Diff   : {0}" -f $Store.Diff) 'DarkGray'
@@ -1119,12 +1460,14 @@ function Show-Help {
     Write-Host '  apply    ' -NoNewline -ForegroundColor Yellow; Write-Host 'execute plan.json. The only verb that writes.'
     Write-Host '  restore  ' -NoNewline -ForegroundColor Cyan; Write-Host 'undo a quarantine from its manifest.'
     Write-Host '  diff     ' -NoNewline -ForegroundColor Cyan; Write-Host 'what grew, shrank or appeared since the last scan. Read-only.'
+    Write-Host '  check    ' -NoNewline -ForegroundColor Cyan; Write-Host 'watchlist only, in seconds: GPU driver bugs, known space hogs, SSD health, top writers.'
     Write-Host ''
     Write-Host '  .\DriveWarden.ps1 scan -Drive D:' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 search -Name "*.iso" -MinMB 500' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 plan -Drive D: -Mode Quarantine' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 apply -Drive D: -Execute' -ForegroundColor DarkGray
     Write-Host '  .\DriveWarden.ps1 diff -Drive C:' -ForegroundColor DarkGray
+    Write-Host '  .\DriveWarden.ps1 check' -ForegroundColor DarkGray
     Write-Host ''
 }
 
@@ -1135,6 +1478,7 @@ switch ($Command) {
     'apply'   { Invoke-Apply }
     'restore' { Invoke-Restore }
     'diff'    { Invoke-Diff }
+    'check'   { Invoke-Check }
     'report'  {
         $Store = Get-Paths -D $Drive
         if (-not (Test-Path -LiteralPath $Store.Scan)) { throw "No scan for $Drive." }
